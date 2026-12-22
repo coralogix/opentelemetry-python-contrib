@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.10"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -50,6 +50,7 @@ members = [
     "opentelemetry-instrumentation-pika",
     "opentelemetry-instrumentation-psycopg",
     "opentelemetry-instrumentation-psycopg2",
+    "opentelemetry-instrumentation-psycopg2-binary",
     "opentelemetry-instrumentation-pymemcache",
     "opentelemetry-instrumentation-pymongo",
     "opentelemetry-instrumentation-pymssql",
@@ -4799,6 +4800,37 @@ requires-dist = [
     { name = "psycopg2-binary", marker = "extra == 'instruments-any'", specifier = ">=2.7.3.1" },
 ]
 provides-extras = ["instruments", "instruments-any"]
+
+[[package]]
+name = "opentelemetry-instrumentation-psycopg2-binary"
+source = { editable = "instrumentation/opentelemetry-instrumentation-psycopg2-binary" }
+dependencies = [
+    { name = "opentelemetry-api" },
+    { name = "opentelemetry-instrumentation" },
+    { name = "opentelemetry-instrumentation-dbapi" },
+    { name = "opentelemetry-instrumentation-psycopg2" },
+]
+
+[package.optional-dependencies]
+instruments = [
+    { name = "psycopg2-binary" },
+]
+test = [
+    { name = "opentelemetry-instrumentation-psycopg2" },
+    { name = "opentelemetry-test-utils" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "opentelemetry-api", git = "https://github.com/open-telemetry/opentelemetry-python?subdirectory=opentelemetry-api&branch=main" },
+    { name = "opentelemetry-instrumentation", editable = "opentelemetry-instrumentation" },
+    { name = "opentelemetry-instrumentation-dbapi", editable = "instrumentation/opentelemetry-instrumentation-dbapi" },
+    { name = "opentelemetry-instrumentation-psycopg2", editable = "instrumentation/opentelemetry-instrumentation-psycopg2" },
+    { name = "opentelemetry-instrumentation-psycopg2", extras = ["instruments"], marker = "extra == 'test'", editable = "instrumentation/opentelemetry-instrumentation-psycopg2" },
+    { name = "opentelemetry-test-utils", marker = "extra == 'test'", git = "https://github.com/open-telemetry/opentelemetry-python?subdirectory=tests%2Fopentelemetry-test-utils&branch=main" },
+    { name = "psycopg2-binary", marker = "extra == 'instruments'", specifier = ">=2.7.3.1" },
+]
+provides-extras = ["instruments", "test"]
 
 [[package]]
 name = "opentelemetry-instrumentation-pymemcache"

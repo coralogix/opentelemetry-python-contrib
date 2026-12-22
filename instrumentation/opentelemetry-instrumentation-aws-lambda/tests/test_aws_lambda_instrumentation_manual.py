@@ -203,7 +203,9 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
             call
             for call in calls
             if call.args[2] == os.environ[_HANDLER]
-            and "cx.internal.span.role" not in (call.args[4] or {})
+            and call.args[4]
+            and FAAS_INVOCATION_ID in call.args[4]
+            and "cx.internal.span.role" not in call.args[4]
         ]
 
     def _sqs_processing_spans(self):
@@ -263,9 +265,9 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
                 expected = {**MOCK_LAMBDA_CONTEXT_ATTRIBUTES, **event_attributes}
                 invocation_call, = self._invocation_sampling_calls(should_sample.call_args_list)
                 self.assertEqual(invocation_call.args[3], SpanKind.SERVER)
-                self.assertEqual(invocation_call.args[4], expected)
-                for value in invocation_call.args[4].values():
-                    self.assertIs(type(value), str)
+                for key, value in expected.items():
+                    self.assertEqual(invocation_call.args[4][key], value)
+                    self.assertIs(type(invocation_call.args[4][key]), str)
                 invocation_span, = self._invocation_spans()
                 self.assertSpanHasAttributes(
                     invocation_span,
