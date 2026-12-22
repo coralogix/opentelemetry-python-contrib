@@ -25,9 +25,10 @@ classifiers = [
   "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
-  "opentelemetry-instrumentation == 0.66b2.dev",
-  "opentelemetry-semantic-conventions == 0.66b2.dev",
+  "opentelemetry-instrumentation == 0.66b3.dev",
+  "opentelemetry-semantic-conventions == 0.66b3.dev",
   "opentelemetry-propagator-aws-xray ~= 1.0",
+  "opentelemetry-util-http == 0.66b3.dev",
 ]
 
 [project.optional-dependencies]
