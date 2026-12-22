@@ -197,6 +197,24 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
         self.addCleanup(self.tracer_provider.shutdown)
         instrumentor.instrument(tracer_provider=self.tracer_provider, meter_provider=self.meter_provider)
 
+    @staticmethod
+    def _invocation_sampling_calls(calls):
+        return [
+            call
+            for call in calls
+            if call.args[2] == os.environ[_HANDLER]
+            and "cx.internal.span.role" not in (call.args[4] or {})
+        ]
+
+    def _sqs_processing_spans(self):
+        return [
+            span
+            for span in self.memory_exporter.get_finished_spans()
+            if span.kind == SpanKind.CONSUMER
+            and span.attributes.get(MESSAGING_OPERATION_TYPE) == MessagingOperationTypeValues.PROCESS.value
+            and "cx.internal.span.role" not in span.attributes
+        ]
+
     def test_invocation_attributes_passed_to_sampler(self) -> None:
         cases = (
             ({}, {}),
@@ -239,17 +257,20 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
                 sampler = CapturingSampler()
                 self._instrument_with_sampler(sampler)
 
-                mock_execute_lambda(event)
+                with mock.patch.object(sampler, "should_sample", wraps=sampler.should_sample) as should_sample:
+                    mock_execute_lambda(event)
 
                 expected = {**MOCK_LAMBDA_CONTEXT_ATTRIBUTES, **event_attributes}
-                self.assertEqual(sampler.name, MOCK_LAMBDA_CONTEXT.function_name)
-                self.assertEqual(sampler.kind, SpanKind.SERVER)
-                self.assertEqual(sampler.attributes, expected)
-                for value in sampler.attributes.values():
+                invocation_call, = self._invocation_sampling_calls(should_sample.call_args_list)
+                self.assertEqual(invocation_call.args[3], SpanKind.SERVER)
+                self.assertEqual(invocation_call.args[4], expected)
+                for value in invocation_call.args[4].values():
                     self.assertIs(type(value), str)
-                spans = self.memory_exporter.get_finished_spans()
-                self.assertEqual(len(spans), 1)
-                self.assertEqual(spans[0].attributes, expected)
+                invocation_span, = self._invocation_spans()
+                self.assertSpanHasAttributes(
+                    invocation_span,
+                    {**expected, CLOUD_RESOURCE_ID: MOCK_LAMBDA_CONTEXT.invoked_function_arn},
+                )
 
     def test_http_target_redacts_sensitive_query_parameters(self) -> None:
         cases = (
@@ -276,14 +297,8 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
                 with mock.patch.object(sampler, "should_sample", wraps=sampler.should_sample) as should_sample:
                     mock_execute_lambda(event)
 
-                targets_at_start = [
-                    call.args[4][HTTP_TARGET]
-                    for call in should_sample.call_args_list
-                    if call.args[4]
-                    and HTTP_TARGET in call.args[4]
-                    and "cx.internal.span.role" not in call.args[4]
-                ]
-                self.assertEqual(targets_at_start, [expected_target])
+                invocation_call, = self._invocation_sampling_calls(should_sample.call_args_list)
+                self.assertEqual(invocation_call.args[4][HTTP_TARGET], expected_target)
                 spans = self._invocation_spans()
                 self.assertEqual(len(spans), 1)
                 self.assertEqual(spans[0].attributes[HTTP_TARGET], expected_target)
@@ -292,14 +307,22 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
         sampler = CapturingSampler()
         with mock.patch.dict("os.environ", {_HANDLER: "tests.mocks.lambda_function.rest_api_handler"}):
             self._instrument_with_sampler(sampler)
-            response = mock_execute_lambda(MOCK_LAMBDA_API_GATEWAY_PROXY_EVENT)
+            with mock.patch.object(sampler, "should_sample", wraps=sampler.should_sample) as should_sample:
+                response = mock_execute_lambda(MOCK_LAMBDA_API_GATEWAY_PROXY_EVENT)
+            invocation_call, = self._invocation_sampling_calls(should_sample.call_args_list)
 
         self.assertEqual(response["statusCode"], 200)
-        self.assertNotIn(HTTP_STATUS_CODE, sampler.attributes)
-        spans = self.memory_exporter.get_finished_spans()
-        self.assertEqual(len(spans), 1)
-        self.assertEqual(spans[0].attributes, {**sampler.attributes, HTTP_STATUS_CODE: 200})
-        self.assertIs(type(spans[0].attributes[HTTP_STATUS_CODE]), int)
+        self.assertNotIn(HTTP_STATUS_CODE, invocation_call.args[4])
+        invocation_span, = self._invocation_spans()
+        self.assertSpanHasAttributes(
+            invocation_span,
+            {
+                **invocation_call.args[4],
+                CLOUD_RESOURCE_ID: MOCK_LAMBDA_CONTEXT.invoked_function_arn,
+                HTTP_STATUS_CODE: 200,
+            },
+        )
+        self.assertIs(type(invocation_span.attributes[HTTP_STATUS_CODE]), int)
 
     def test_sqs_attributes_passed_to_sampler(self) -> None:
         for event in (MOCK_LAMBDA_SQS_EVENT, MOCK_LAMBDA_SQS_BATCH_EVENT):
@@ -318,9 +341,15 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
                 }
                 if len(event["Records"]) > 1:
                     process_attributes[MESSAGING_BATCH_MESSAGE_COUNT] = 2
-                self.assertEqual(should_sample.call_count, 2)
-                invocation_call, process_call = should_sample.call_args_list
-                self.assertEqual(invocation_call.args[3], SpanKind.SERVER)
+                invocation_call, = self._invocation_sampling_calls(should_sample.call_args_list)
+                process_call, = (
+                    call
+                    for call in should_sample.call_args_list
+                    if call.args[3] == SpanKind.CONSUMER
+                    and (call.args[4] or {}).get(MESSAGING_OPERATION_TYPE) == MessagingOperationTypeValues.PROCESS.value
+                    and "cx.internal.span.role" not in (call.args[4] or {})
+                )
+                self.assertEqual(invocation_call.args[3], SpanKind.CONSUMER)
                 self.assertEqual(invocation_call.args[4], invocation_attributes)
                 self.assertEqual(process_call.args[3], SpanKind.CONSUMER)
                 self.assertEqual(process_call.args[4], process_attributes)
@@ -328,10 +357,13 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
                     self.assertIs(type(process_call.args[4][key]), type(value))
                 expected_link_count = 2 if len(event["Records"]) > 1 else 0
                 self.assertEqual(len(process_call.args[5]), expected_link_count)
-                spans = self.memory_exporter.get_finished_spans()
-                self.assertEqual(len(spans), 2)
-                self.assertEqual(spans[0].attributes, process_attributes)
-                self.assertEqual(spans[1].attributes, invocation_attributes)
+                process_span, = self._sqs_processing_spans()
+                invocation_span, = self._invocation_spans()
+                self.assertEqual(process_span.attributes, process_attributes)
+                self.assertSpanHasAttributes(
+                    invocation_span,
+                    {**invocation_attributes, CLOUD_RESOURCE_ID: MOCK_LAMBDA_CONTEXT.invoked_function_arn},
+                )
 
     def test_attributes_control_sampling(self) -> None:
         for event, key, value in (
@@ -348,7 +380,11 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
                     result = mock_execute_lambda(event)
 
                     self.assertIsInstance(result, str)
-                    spans = self.memory_exporter.get_finished_spans()
+                    spans = (
+                        self._sqs_processing_spans()
+                        if key in (MESSAGING_DESTINATION_NAME, MESSAGING_BATCH_MESSAGE_COUNT)
+                        else self._invocation_spans()
+                    )
                     self.assertEqual(len(spans), 1 if sampled else 0)
                     if sampled:
                         self.assertEqual(spans[0].attributes[key], value)
