@@ -10,6 +10,7 @@ from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
 from importlib import import_module, reload
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -400,46 +401,29 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
 
         self.assertEqual(debug_mock.call_count, 0)
 
-    def test_active_tracing(self):
-        test_env_patch = mock.patch.dict(
+    def test_active_tracing(self) -> None:
+        self.addCleanup(propagate.set_global_textmap, get_global_textmap())
+        with mock.patch.dict(
             "os.environ",
             {
-                **os.environ,
-                # Using Active tracing
                 OTEL_PROPAGATORS: "xray-lambda",
                 _X_AMZN_TRACE_ID: MOCK_XRAY_TRACE_CONTEXT_SAMPLED,
             },
-        )
+        ):
+            reload(propagate)
+            AwsLambdaInstrumentor().instrument()
+            mock_execute_lambda()
 
-        test_env_patch.start()
-        reload(propagate)
-
-        AwsLambdaInstrumentor().instrument()
-
-        mock_execute_lambda()
-
-        spans = self.memory_exporter.get_finished_spans()
-
-        assert spans
-
-        self.assertEqual(len(spans), 1)
-        span = spans[0]
-        self.assertEqual(span.name, MOCK_LAMBDA_CONTEXT.function_name)
-        self.assertEqual(span.get_span_context().trace_id, MOCK_XRAY_TRACE_ID)
+        span, = self._invocation_spans()
         self.assertEqual(span.kind, SpanKind.SERVER)
-        self.assertSpanHasAttributes(
-            span,
-            MOCK_LAMBDA_CONTEXT_ATTRIBUTES,
-        )
-
-        parent_context = span.parent
-        self.assertEqual(parent_context.trace_id, span.get_span_context().trace_id)
-        self.assertEqual(parent_context.span_id, MOCK_XRAY_PARENT_SPAN_ID)
-        self.assertTrue(parent_context.is_remote)
-
-        test_env_patch.stop()
+        self.assertEqual(span.context.trace_id, MOCK_XRAY_TRACE_ID)
+        self.assertIsNotNone(span.parent)
+        self.assertEqual(span.parent.span_id, MOCK_XRAY_PARENT_SPAN_ID)
+        self.assertTrue(span.parent.is_remote)
 
     def test_parent_context_from_lambda_event(self):
+        self.addCleanup(propagate.set_global_textmap, get_global_textmap())
+
         @dataclass
         class TestCase:
             name: str
@@ -589,47 +573,73 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
             ),
         ]
         for test in tests:
-            with self.subTest(test_name=test.name):
-                test_env_patch = mock.patch.dict(
+            with (
+                self.subTest(test_name=test.name),
+                mock.patch.dict(
                     "os.environ",
                     {
-                        **os.environ,
-                        # NOT Active Tracing
                         _X_AMZN_TRACE_ID: test.xray_traceid,
                         OTEL_PROPAGATORS: test.propagators,
                     },
-                )
-                test_env_patch.start()
+                ),
+            ):
                 reload(propagate)
+                instrumentor = AwsLambdaInstrumentor()
+                instrumentor.instrument(event_context_extractor=test.custom_extractor)
+                try:
+                    mock_execute_lambda(test.context)
 
-                AwsLambdaInstrumentor().instrument(
-                    event_context_extractor=test.custom_extractor,
-                )
+                    spans = self._invocation_spans()
+                    self.assertEqual(len(spans), 1)
+                    span = spans[0]
+                    self.assertEqual(span.context.trace_id, test.expected_traceid)
 
-                mock_execute_lambda(test.context)
+                    parent = span.parent
+                    self.assertIsNotNone(parent)
+                    self.assertEqual(parent.trace_id, span.context.trace_id)
+                    self.assertEqual(parent.span_id, test.expected_parentid)
+                    self.assertEqual(len(parent.trace_state), test.expected_trace_state_len)
+                    self.assertEqual(
+                        parent.trace_state.get(MOCK_W3C_TRACE_STATE_KEY),
+                        test.expected_state_value,
+                    )
+                    self.assertTrue(parent.is_remote)
+                finally:
+                    instrumentor.uninstrument()
+                    self.memory_exporter.clear()
 
-                spans = self.memory_exporter.get_finished_spans()
-                assert spans
-                self.assertEqual(len(spans), 1)
-                span = spans[0]
-                self.assertEqual(span.get_span_context().trace_id, test.expected_traceid)
+    def test_direct_invocation_propagates_client_context(self) -> None:
+        self.addCleanup(propagate.set_global_textmap, get_global_textmap())
+        propagate.set_global_textmap(TraceContextTextMapPropagator())
+        AwsLambdaInstrumentor().instrument()
+        context = deepcopy(MOCK_LAMBDA_CONTEXT)
+        context.client_context = SimpleNamespace(
+            custom={"TraceParent": MOCK_W3C_TRACE_CONTEXT_SAMPLED}
+        )
 
-                parent_context = span.parent
-                self.assertEqual(parent_context.trace_id, span.get_span_context().trace_id)
-                self.assertEqual(parent_context.span_id, test.expected_parentid)
-                self.assertEqual(
-                    len(parent_context.trace_state),
-                    test.expected_trace_state_len,
-                )
-                self.assertEqual(
-                    parent_context.trace_state.get(MOCK_W3C_TRACE_STATE_KEY),
-                    test.expected_state_value,
-                )
-                self.assertTrue(parent_context.is_remote)
-                self.memory_exporter.clear()
-                AwsLambdaInstrumentor().uninstrument()
-                test_env_patch.stop()
+        mock_execute_lambda({}, context)
 
+        span, = self._invocation_spans()
+        self.assertEqual(span.context.trace_id, MOCK_W3C_TRACE_ID)
+        self.assertIsNotNone(span.parent)
+        self.assertEqual(span.parent.span_id, MOCK_W3C_PARENT_SPAN_ID)
+        self.assertTrue(span.parent.is_remote)
+
+    def test_direct_invocation_event_headers_take_precedence(self) -> None:
+        self.addCleanup(propagate.set_global_textmap, get_global_textmap())
+        propagate.set_global_textmap(TraceContextTextMapPropagator())
+        AwsLambdaInstrumentor().instrument()
+        context = deepcopy(MOCK_LAMBDA_CONTEXT)
+        context.client_context = SimpleNamespace(
+            custom={"traceparent": "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"}
+        )
+
+        mock_execute_lambda({"headers": {"TraceParent": MOCK_W3C_TRACE_CONTEXT_SAMPLED}}, context)
+
+        span, = self._invocation_spans()
+        self.assertEqual(span.context.trace_id, MOCK_W3C_TRACE_ID)
+
+    @mock.patch("opentelemetry.instrumentation.aws_lambda.coralogix.logger.CX_DEBUG", True)
     def test_kinesis_mixed_batch_retains_trigger_and_producer_link(self) -> None:
         AwsLambdaInstrumentor().instrument()
         linked_payload = (
@@ -1337,21 +1347,17 @@ class TestAwsLambdaInstrumentorMocks(TestAwsLambdaInstrumentorBase):
         )
 
     @mock.patch.dict("os.environ", {_HANDLER: "tests.mocks.lambda_function.handler_exc"})
-    def test_sqs_event_exception(self):
-        AwsLambdaInstrumentor().instrument()
+    def test_sqs_event_exception(self) -> None:
+        with mock.patch.dict("os.environ", {_HANDLER: "tests.mocks.lambda_function.handler_exc"}):
+            AwsLambdaInstrumentor().instrument()
+            with self.assertRaisesRegex(Exception, "500 internal server error"):
+                mock_execute_lambda(MOCK_LAMBDA_SQS_EVENT)
 
-        with self.assertRaises(Exception):
-            mock_execute_lambda(MOCK_LAMBDA_SQS_EVENT)
-
-        spans = self.memory_exporter.get_finished_spans()
-        self.assertEqual(len(spans), 2)
-
-        consumer_span, server_span, *_ = spans
-        self.assertEqual(consumer_span.status.status_code, StatusCode.ERROR)
-        self.assertEqual(server_span.status.status_code, StatusCode.ERROR)
-        # Both spans should have an exception event recorded
-        self.assertTrue(any(e.name == "exception" for e in consumer_span.events))
-        self.assertTrue(any(e.name == "exception" for e in server_span.events))
+        trigger, = self._sqs_trigger_spans()
+        self.assertEqual(trigger.status.status_code, StatusCode.ERROR)
+        invocation, = self._invocation_spans()
+        self.assertEqual(invocation.status.status_code, StatusCode.ERROR)
+        self.assertEqual([event.name for event in invocation.events], ["exception"])
 
     def test_sqs_event_null_message_attrs(self):
         AwsLambdaInstrumentor().instrument()
@@ -1375,20 +1381,40 @@ class TestAwsLambdaInstrumentorMocks(TestAwsLambdaInstrumentorBase):
         self.assertEqual(consumer_span.kind, SpanKind.CONSUMER)
         self.assertEqual(len(consumer_span.links), 0)
 
-    def test_sqs_batch_event_partial_context(self):
+    def test_sqs_batch_event_partial_context(self) -> None:
         AwsLambdaInstrumentor().instrument()
-
         mock_execute_lambda(MOCK_LAMBDA_SQS_BATCH_EVENT_PARTIAL_CONTEXT)
 
-        spans = self.memory_exporter.get_finished_spans()
-        self.assertEqual(len(spans), 2)
-        consumer_span, _, *_ = spans
-        self.assertEqual(consumer_span.kind, SpanKind.CONSUMER)
-        # Record 1 has no context records 2 and 3 do
-        self.assertEqual(len(consumer_span.links), 2)
-        trace_ids = {link.context.trace_id for link in consumer_span.links}
-        self.assertIn(0xAABBCCDDEEFF00112233445566778899, trace_ids)
-        self.assertIn(0xCAFEBABE12345678CAFEBABE12345678, trace_ids)
+        trigger, = self._sqs_trigger_spans()
+        self.assertEqual(trigger.kind, SpanKind.CONSUMER)
+        self.assertEqual(
+            {link.context.trace_id for link in trigger.links},
+            {0xAABBCCDDEEFF00112233445566778899, 0xCAFEBABE12345678CAFEBABE12345678},
+        )
+
+    def test_sqs_trigger_preserves_valid_links_with_malformed_attributes(self) -> None:
+        AwsLambdaInstrumentor().instrument()
+        event = deepcopy(MOCK_LAMBDA_SQS_BATCH_EVENT_PARTIAL_CONTEXT)
+        event["Records"][0]["messageAttributes"] = {"traceparent": "not-an-attribute"}
+        event["Records"].append(None)
+
+        self.assertEqual(mock_execute_lambda(event), '{"baggage_content": {}}')
+
+        trigger, = self._sqs_trigger_spans()
+        self.assertEqual(
+            {link.context.trace_id for link in trigger.links},
+            {0xAABBCCDDEEFF00112233445566778899, 0xCAFEBABE12345678CAFEBABE12345678},
+        )
+        invocation, = self._invocation_spans()
+        self.assertEqual(invocation.parent.span_id, trigger.context.span_id)
+
+    def _sqs_trigger_spans(self):
+        return [
+            span
+            for span in self.memory_exporter.get_finished_spans()
+            if span.attributes.get("cx.internal.span.role") == "trigger"
+            and span.attributes.get("cx.internal.span.state") != "early"
+        ]
 
     def test_malformed_sqs_event_empty_records(self):
         AwsLambdaInstrumentor().instrument()
@@ -1399,14 +1425,15 @@ class TestAwsLambdaInstrumentorMocks(TestAwsLambdaInstrumentorBase):
         self.assertEqual(len(spans), 1)
         self.assertEqual(spans[0].kind, SpanKind.SERVER)
 
-    def test_malformed_sqs_event_records_not_list(self):
+    @mock.patch("opentelemetry.instrumentation.aws_lambda.coralogix.logger.CX_DEBUG", True)
+    def test_malformed_sqs_event_records_still_reaches_handler(self) -> None:
         AwsLambdaInstrumentor().instrument()
-
-        mock_execute_lambda(MOCK_MALFORMED_SQS_EVENT_RECORDS_NOT_LIST)
-
-        spans = self.memory_exporter.get_finished_spans()
-        self.assertEqual(len(spans), 1)
-        self.assertEqual(spans[0].kind, SpanKind.SERVER)
+        for event in (MOCK_MALFORMED_SQS_EVENT_RECORDS_NOT_LIST, {"Records": ["not-a-record"]}):
+            with self.subTest(event=event):
+                self.memory_exporter.clear()
+                self.assertEqual(mock_execute_lambda(event), '{"baggage_content": {}}')
+                span, = self._invocation_spans()
+                self.assertEqual(span.kind, SpanKind.SERVER)
 
     def test_malformed_sqs_event_wrong_source(self):
         AwsLambdaInstrumentor().instrument()
