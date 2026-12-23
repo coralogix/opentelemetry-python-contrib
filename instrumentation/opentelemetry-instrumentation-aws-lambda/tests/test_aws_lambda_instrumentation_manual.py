@@ -3,6 +3,7 @@
 
 # pylint: disable=too-many-lines
 
+import base64
 import logging
 import os
 from collections.abc import Callable
@@ -628,6 +629,50 @@ class TestAwsLambdaInstrumentor(TestAwsLambdaInstrumentorBase):
                 self.memory_exporter.clear()
                 AwsLambdaInstrumentor().uninstrument()
                 test_env_patch.stop()
+
+    def test_kinesis_mixed_batch_retains_trigger_and_producer_link(self) -> None:
+        AwsLambdaInstrumentor().instrument()
+        linked_payload = (
+            f'{{"_context":{{"traceparent":"{MOCK_W3C_TRACE_CONTEXT_SAMPLED}"}}}}'
+        ).encode()
+        unusable_payloads = (
+            base64.b64encode(b"plain text").decode(),
+            base64.b64encode(b'{"message":"no context"}').decode(),
+            base64.b64encode(b'{"_context":{"traceparent":42}}').decode(),
+            base64.b64encode(b'["not an object"]').decode(),
+            base64.b64encode(b"\xff").decode(),
+            "invalid base64",
+        )
+
+        def record(data: str) -> dict[str, Any]:
+            return {
+                "eventSource": "aws:kinesis",
+                "eventSourceARN": "arn:aws:kinesis:us-east-1:123456:stream/test",
+                "kinesis": {"data": data},
+            }
+
+        linked_data = base64.b64encode(linked_payload).decode()
+        for data in unusable_payloads:
+            for batch in ((data, linked_data), (linked_data, data), (data,)):
+                with self.subTest(batch=batch):
+                    self.memory_exporter.clear()
+                    mock_execute_lambda({"Records": [record(item) for item in batch]})
+                    triggers = [
+                        span
+                        for span in self.memory_exporter.get_finished_spans()
+                        if span.attributes.get("cx.internal.span.role") == "trigger"
+                        and span.attributes.get("cx.internal.span.state") != "early"
+                    ]
+                    self.assertEqual(len(triggers), 1)
+                    trigger = triggers[0]
+                    self.assertEqual(trigger.kind, SpanKind.CONSUMER)
+                    self.assertEqual(trigger.attributes.get("faas.trigger.type"), "Kinesis")
+                    self.assertEqual(
+                        [(link.context.trace_id, link.context.span_id) for link in trigger.links],
+                        [(MOCK_W3C_TRACE_ID, MOCK_W3C_PARENT_SPAN_ID)] if len(batch) == 2 else [],
+                    )
+                    (invocation,) = self._invocation_spans()
+                    self.assertEqual(invocation.parent, trigger.context)
 
     def test_lambda_no_error_with_invalid_flush_timeout(self):
         test_env_patch = mock.patch.dict(
