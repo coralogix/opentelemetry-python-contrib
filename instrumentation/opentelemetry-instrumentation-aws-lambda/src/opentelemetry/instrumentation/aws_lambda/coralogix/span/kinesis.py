@@ -1,21 +1,20 @@
-
 """
 This module provides functionality for creating OpenTelemetry spans for Kinesis events.
 """
 
-from typing import List, Tuple, Dict, Any
 import base64
 import json
+from typing import Any
 
-from opentelemetry.semconv.trace import SpanAttributes
-from opentelemetry.trace import set_span_in_context, Span, SpanKind
 from opentelemetry.context.context import Context
-from opentelemetry.trace import Link, span
+from opentelemetry.instrumentation.aws_lambda.coralogix import attributes as cx_attributes
+from opentelemetry.instrumentation.aws_lambda.coralogix.logger import cx_exception
+from opentelemetry.instrumentation.aws_lambda.coralogix.span import CoralogixSpan
 from opentelemetry.propagate import get_global_textmap
+from opentelemetry.semconv.trace import SpanAttributes
+from opentelemetry.trace import Link, Span, SpanKind, set_span_in_context
 from opentelemetry.trace.propagation import get_current_span
 
-from opentelemetry.instrumentation.aws_lambda.coralogix.span import CoralogixSpan
-from opentelemetry.instrumentation.aws_lambda.coralogix import attributes as cx_attributes
 
 class KinesisSpan(CoralogixSpan):
     """
@@ -35,28 +34,49 @@ class KinesisSpan(CoralogixSpan):
     def get_child_span_type(self) -> SpanKind:
         return SpanKind.INTERNAL
 
-    def before_run(self) -> Tuple[Span, Context]:
-        links: List[Link] = []
+    def before_run(self) -> tuple[Span, Context]:
+        links: list[Link] = []
         queue_url = ""
+        first_body = None
 
-        records = self.lambda_event.get("Records")
-
-        for record in records:  # type: ignore[index]
-            if record.get("kinesis") is None:
+        for index, record in enumerate(self.lambda_event.get("Records", [])):
+            kinesis = record.get("kinesis") if isinstance(record, dict) else None
+            if not isinstance(kinesis, dict):
                 continue
 
-            if queue_url == "":
-                queue_url = record.get("eventSourceARN")
+            if not queue_url:
+                queue_url = record.get("eventSourceARN") or ""
 
-            data = record["kinesis"].get("data")
-            if data is not None:
-                decoded_bytes = base64.b64decode(data)
-                decoded_string = decoded_bytes.decode('utf-8')
-                data = json.loads(decoded_string)
-                ctx = get_global_textmap().extract(carrier=data.get("_context"))
-                span_ctx = get_current_span(ctx).get_span_context()
-                if span_ctx.span_id != span.INVALID_SPAN_ID:
-                    links.append(Link(span_ctx))
+            data = kinesis.get("data")
+            if not isinstance(data, (str, bytes)):
+                continue
+            try:
+                decoded = base64.b64decode(data, validate=True).decode("utf-8")
+                body = json.loads(decoded)
+            except ValueError:
+                continue
+            if not isinstance(body, dict):
+                continue
+            if index == 0:
+                first_body = body
+
+            carrier = body.get("_context")
+            if not isinstance(carrier, dict) or not carrier or not all(
+                isinstance(key, str) and isinstance(value, str)
+                for key, value in carrier.items()
+            ):
+                continue
+
+            try:
+                context = get_global_textmap().extract(
+                    carrier=carrier, context=Context()
+                )
+                span_context = get_current_span(context).get_span_context()
+            except Exception as error:
+                cx_exception(error, "Error extracting context from Kinesis record")
+                continue
+            if span_context.is_valid:
+                links.append(Link(span_context))
 
         # Get span name
         span_name = self.orig_handler_name
@@ -85,17 +105,12 @@ class KinesisSpan(CoralogixSpan):
         if dest:
             self.generated_span.set_attribute(SpanAttributes.MESSAGING_DESTINATION, dest)
 
-        first_record: Dict[str, Any] = records[0]  # type: ignore[index]
-        if first_record.get("kinesis") and first_record["kinesis"].get("data"):  # type: ignore[unknown-get]
-            decoded_bytes = base64.b64decode(first_record["kinesis"].get("data"))  # type: ignore[unknown-get]
-            decoded_string = decoded_bytes.decode('utf-8')
-            body = json.loads(decoded_string)
-
-            self.set_rpc_request_body(body)
+        if first_body is not None:
+            self.set_rpc_request_body(first_body)
 
         return self.generated_span, set_span_in_context(self.generated_span)
 
-    def after_run(self, result: Dict[str, Any]) -> None:
+    def after_run(self, result: dict[str, Any]) -> None:
         if result.get("ResponseMetadata") and result.get("ResponseMetadata").get("HTTPStatusCode"):  # type: ignore[unknown-get]
             self.generated_span.set_attribute(
                 SpanAttributes.HTTP_STATUS_CODE,
