@@ -122,7 +122,6 @@ from opentelemetry.trace.span import (
 
 from opentelemetry.instrumentation.aws_lambda.coralogix.logger import cx_exception
 from opentelemetry.instrumentation.aws_lambda.coralogix import instrumentor as cxinstrumentor
-from opentelemetry.instrumentation.aws_lambda.coralogix import context as cx_context
 from opentelemetry.util.http import redact_query_string
 
 logger = logging.getLogger(__name__)
@@ -172,27 +171,17 @@ def _get_lambda_event_type(lambda_event: Any) -> _LambdaEventType:
     return _LambdaEventType.UNKNOWN
 
 
-def _default_event_context_extractor(lambda_event: Any) -> Context:
-    """Default way of extracting the context from the Lambda Event.
-
-    Assumes the Lambda Event is a map with the headers under the 'headers' key.
-    This is the mapping to use when the Lambda is invoked by an API Gateway
-    REST API where API Gateway is acting as a pure proxy for the request.
-    Protects headers from being something other than dictionary, as this
-    is what downstream propagators expect.
-
-    See more:
-    https://docs.aws.amazon.com/apigateway/latest/developerguide/set-up-lambda-proxy-integrations.html#api-gateway-simple-proxy-for-lambda-input-format
-
-    Args:
-        lambda_event: user-defined, so it could be anything, but this
-            method counts on it being a map with a 'headers' key
-    Returns:
-        A Context with configuration found in the event.
-    """
-    return get_global_textmap().extract(
-        CIDict(_extract_http_headers(lambda_event)),
-    )
+def _default_event_context_extractor(
+    lambda_event: Any, lambda_context: LambdaContext | None = None
+) -> Context:
+    """Extract propagation fields from invocation metadata and event headers."""
+    client_context = getattr(lambda_context, "client_context", None)
+    custom = getattr(client_context, "custom", None)
+    carrier = CIDict()
+    if isinstance(custom, dict):
+        carrier.update((key, value) for key, value in custom.items() if isinstance(value, str))
+    carrier.update(_extract_http_headers(lambda_event))
+    return get_global_textmap().extract(carrier)
 
 
 def _extract_http_headers(lambda_event: Any) -> dict[str, Any]:
@@ -214,32 +203,6 @@ def _extract_http_headers(lambda_event: Any) -> dict[str, Any]:
         **headers,
         **normalized_multi_value_headers,
     }
-
-
-def _determine_parent_context(
-    lambda_event: Any,
-    event_context_extractor: Callable[[Any], Context],
-) -> Context:
-    """Determine the parent context for the current Lambda invocation.
-
-    See more:
-    https://github.com/open-telemetry/opentelemetry-specification/blob/main/specification/trace/semantic_conventions/instrumentation/aws-lambda.md#determining-the-parent-of-a-span
-
-    Args:
-        lambda_event: user-defined, so it could be anything, but this
-            method counts it being a map with a 'headers' key
-        event_context_extractor: a method which takes the Lambda
-            Event as input and extracts an OTel Context from it. By default,
-            the context is extracted from the HTTP headers of an API Gateway
-            request.
-    Returns:
-        A Context with configuration found in the carrier.
-    """
-
-    if event_context_extractor is None:
-        return _default_event_context_extractor(lambda_event)
-
-    return event_context_extractor(lambda_event)
 
 
 def _get_api_gateway_v1_proxy_attributes(
@@ -358,7 +321,7 @@ def _instrument(
     wrapped_module_name,
     wrapped_function_name,
     flush_timeout,
-    event_context_extractor: Callable[[Any], Context],
+    event_context_extractor: Callable[[Any], Context] | None,
     tracer_provider: TracerProvider = None,
     meter_provider: MeterProvider = None,
 ):
@@ -374,27 +337,19 @@ def _instrument(
         lambda_event = args[0]
         lambda_context = args[1]
 
-        parent_context = cx_context.determine_parent_context(
-            lambda_event,
-            event_context_extractor,
-            _determine_parent_context,  # type: ignore[arg-type]
-        )
+        if event_context_extractor is None:
+            parent_context = _default_event_context_extractor(lambda_event, lambda_context)
+        else:
+            parent_context = event_context_extractor(lambda_event)
 
-        try:
-            event_source = lambda_event["Records"][0].get(
-                "eventSource"
-            ) or lambda_event["Records"][0].get("EventSource")
-            if event_source in {
-                "aws:sqs",
-                "aws:s3",
-                "aws:sns",
-                "aws:dynamodb",
-            }:
-                span_kind = SpanKind.CONSUMER
-            else:
-                span_kind = SpanKind.SERVER
-        except (IndexError, KeyError, TypeError):
-            span_kind = SpanKind.SERVER
+        records = lambda_event.get("Records") if isinstance(lambda_event, dict) else None
+        event_source = None
+        if isinstance(records, list) and records and isinstance(records[0], dict):
+            event_source = records[0].get("eventSource") or records[0].get("EventSource")
+
+        span_kind = SpanKind.SERVER
+        if event_source in ("aws:sqs", "aws:s3", "aws:sns", "aws:dynamodb"):
+            span_kind = SpanKind.CONSUMER
 
         tracer = get_tracer(
             __name__,
@@ -517,6 +472,8 @@ def _instrument(
                     exception = exc
                     span.set_status(Status(StatusCode.ERROR))
                     span.record_exception(exception)
+                    if event_type is _LambdaEventType.SQS and trigger_span is not None:
+                        trigger_span.set_status(Status(StatusCode.ERROR))
 
                 if event_type is _LambdaEventType.API_GATEWAY and isinstance(result, dict) and result.get("statusCode"):
                     status_code = result.get("statusCode")
@@ -725,7 +682,7 @@ class AwsLambdaInstrumentor(BaseInstrumentor):
             self._wrapped_module_name,
             self._wrapped_function_name,
             flush_timeout,
-            event_context_extractor=kwargs.get("event_context_extractor", _default_event_context_extractor),
+            event_context_extractor=kwargs.get("event_context_extractor"),
             tracer_provider=kwargs.get("tracer_provider"),
             meter_provider=kwargs.get("meter_provider"),
         )

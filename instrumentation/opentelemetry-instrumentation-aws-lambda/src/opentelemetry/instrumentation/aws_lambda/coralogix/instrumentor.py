@@ -43,17 +43,14 @@ def get_cx_instrumentor(
     """
     Get the span and context for the given lambda event.
     """
-    instrumentor_classes: List[Type[CoralogixSpan]] = [
-        APIGatewaySpan,
-        S3Span,
-        SQSSpan,
-        SNSSpan,
-        KinesisSpan,
-        DynamoSpan,
-        CognitoSpan,
-        EventBridgeSpan,
-        StepFunctionsSpan,
-    ]
+    if not isinstance(lambda_event, dict):
+        return None
+
+    instrumentor_classes: List[Type[CoralogixSpan]] = [APIGatewaySpan]
+    records = lambda_event.get("Records")
+    if isinstance(records, list) and records and isinstance(records[0], dict):
+        instrumentor_classes.extend((S3Span, SQSSpan, SNSSpan, KinesisSpan, DynamoSpan))
+    instrumentor_classes.extend((CognitoSpan, EventBridgeSpan, StepFunctionsSpan))
 
     try:
         for instrumentor_class in instrumentor_classes:

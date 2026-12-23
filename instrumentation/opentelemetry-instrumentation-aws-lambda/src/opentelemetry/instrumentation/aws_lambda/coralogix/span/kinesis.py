@@ -110,9 +110,12 @@ class KinesisSpan(CoralogixSpan):
 
         return self.generated_span, set_span_in_context(self.generated_span)
 
-    def after_run(self, result: dict[str, Any]) -> None:
-        if result.get("ResponseMetadata") and result.get("ResponseMetadata").get("HTTPStatusCode"):  # type: ignore[unknown-get]
+    def after_run(self, result: Any) -> None:
+        if not isinstance(result, dict):
+            return
+
+        metadata = result.get("ResponseMetadata")
+        if isinstance(metadata, dict) and metadata.get("HTTPStatusCode"):
             self.generated_span.set_attribute(
-                SpanAttributes.HTTP_STATUS_CODE,
-                result.get("ResponseMetadata").get("HTTPStatusCode")  # type: ignore[unknown-get]
+                SpanAttributes.HTTP_STATUS_CODE, metadata["HTTPStatusCode"]
             )

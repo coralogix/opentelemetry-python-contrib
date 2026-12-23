@@ -68,6 +68,8 @@ def _extract_sqs_queue_name(arn: str) -> str:
 def _get_sqs_span_links(records: list[dict[str, Any]]) -> list[Link]:
     links = []
     for record in records:
+        if not isinstance(record, dict):
+            continue
         msg_attrs = record.get("messageAttributes") or {}
         if not msg_attrs or not isinstance(msg_attrs, dict):
             continue
